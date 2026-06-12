@@ -1,0 +1,272 @@
+// Carbon-Trust canonical data model.
+//
+// Design rules:
+//  - Multi-registry from day one (every record hangs off a Registry).
+//  - Bitemporal: we keep both "event happened" dates and "we observed it" dates,
+//    and never overwrite history (ProjectVersion + Snapshot give a full audit trail).
+//  - The current Project row is a fast-read projection of the latest version.
+//  - Anchors + AnchorLeaf make any observation independently provable on-chain.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum StatusCategory {
+  ACTIVE
+  PIPELINE
+  ON_HOLD
+  LATE_TO_VERIFY
+  INACTIVE
+  WITHDRAWN
+  REJECTED
+  OTHER
+}
+
+enum EventType {
+  PROJECT_LISTED
+  STATUS_CHANGE
+  ISSUANCE
+  RETIREMENT
+  CANCELLATION
+  BUFFER_RESERVE
+  BUFFER_REVERSAL
+  TRANSFER
+  OTHER
+}
+
+enum AnchorStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+}
+
+enum FlagSeverity {
+  INFO
+  WARN
+  CRITICAL
+}
+
+enum FlagStatus {
+  OPEN // detected, not yet reviewed
+  REVIEWED // a human looked, kept internal
+  PUBLISHED // surfaced publicly on the dossier
+  DISMISSED // false positive
+}
+
+model Registry {
+  id        String    @id @default(cuid())
+  slug      String    @unique // "verra"
+  name      String
+  createdAt DateTime  @default(now())
+  projects  Project[]
+  events    CreditEvent[]
+  snapshots Snapshot[]
+}
+
+model Project {
+  id                String         @id @default(cuid())
+  registry          Registry       @relation(fields: [registryId], references: [id])
+  registryId        String
+  registryProjectId String // "VCS1234"
+  name              String
+  proponent         String?
+  projectType       String?
+  afoluActivities   String?
+  methodology       String?
+  status            String? // raw registry text
+  statusCategory    StatusCategory @default(OTHER)
+  country           String?
+  region            String?
+  estAnnualReductions Float?
+  registrationDate    DateTime?
+  creditingPeriodStart DateTime?
+  creditingPeriodEnd   DateTime?
+  sourceUrl         String?
+  /// keccak256 of the canonical normalized record for the current state
+  contentHash       String
+  firstSeenAt       DateTime       @default(now())
+  lastSeenAt        DateTime       @default(now())
+
+  versions ProjectVersion[]
+  events   CreditEvent[]
+  flags    Flag[]
+
+  @@unique([registryId, registryProjectId])
+  @@index([statusCategory])
+  @@index([country])
+  @@index([methodology])
+}
+
+/// Immutable append-only history: one row per observed change to a project.
+model ProjectVersion {
+  id             String         @id @default(cuid())
+  project        Project        @relation(fields: [projectId], references: [id])
+  projectId      String
+  snapshot       Snapshot       @relation(fields: [snapshotId], references: [id])
+  snapshotId     String
+  observedAt     DateTime       @default(now())
+  status         String?
+  statusCategory StatusCategory
+  /// keccak256 of the canonical normalized record at this version (this is the Merkle leaf)
+  contentHash    String
+  /// full normalized record, for replay/audit
+  payload        Json
+
+  @@index([projectId, observedAt])
+  @@index([contentHash])
+}
+
+model CreditEvent {
+  id                String    @id @default(cuid())
+  registry          Registry  @relation(fields: [registryId], references: [id])
+  registryId        String
+  project           Project?  @relation(fields: [projectId], references: [id])
+  projectId         String?
+  registryProjectId String
+  type              EventType
+  vintageYear       Int?
+  quantity          Float?
+  serialStart       String?
+  serialEnd         String?
+  beneficiary       String?
+  retirementReason  String?
+  eventDate         DateTime?
+  observedAt        DateTime  @default(now())
+  snapshot          Snapshot  @relation(fields: [snapshotId], references: [id])
+  snapshotId        String
+  /// keccak256 of the canonical event record (Merkle leaf)
+  contentHash       String    @unique
+  payload           Json
+
+  @@index([registryProjectId])
+  @@index([type])
+  @@index([serialStart])
+  @@index([beneficiary])
+}
+
+/// One fetch of one registry dataset. Raw bytes live in blob storage, addressed by rawHash.
+model Snapshot {
+  id            String   @id @default(cuid())
+  registry      Registry @relation(fields: [registryId], references: [id])
+  registryId    String
+  dataset       String // "projects" | "transactions"
+  fetchedAt     DateTime @default(now())
+  rowCount      Int
+  /// keccak256 of the raw source bytes; doubles as the blob storage key
+  rawHash       String
+  blobKey       String
+  /// keccak256 over the sorted list of this snapshot's normalized record hashes
+  contentHash   String
+  prevSnapshotId String?
+
+  projectVersions ProjectVersion[]
+  events          CreditEvent[]
+  anchorLeaves    AnchorLeaf[]
+
+  @@index([registryId, dataset, fetchedAt])
+  @@index([rawHash])
+}
+
+/// A batch of leaf hashes committed to a public chain as one Merkle root.
+model Anchor {
+  id              String       @id @default(cuid())
+  chain           String // "base" | "base-sepolia" | "ethereum"
+  contractAddress String
+  /// on-chain batchId returned by the RegistryAnchor contract
+  batchId         BigInt?
+  merkleRoot      String
+  leafCount       Int
+  txHash          String?
+  blockNumber     BigInt?
+  status          AnchorStatus @default(PENDING)
+  anchoredAt      DateTime     @default(now())
+  confirmedAt     DateTime?
+  meta            String?
+
+  leaves AnchorLeaf[]
+
+  @@index([merkleRoot])
+  @@index([status])
+}
+
+/// Lets us prove a single observation: leaf + proof recompute to the anchored root.
+model AnchorLeaf {
+  id         String   @id @default(cuid())
+  anchor     Anchor   @relation(fields: [anchorId], references: [id])
+  anchorId   String
+  leafHash   String
+  /// JSON array of sibling hashes from leaf to root
+  proof      Json
+  /// what this leaf commits to
+  refType    String // "projectVersion" | "creditEvent" | "snapshot"
+  refId      String
+  snapshot   Snapshot? @relation(fields: [snapshotId], references: [id])
+  snapshotId String?
+
+  @@index([leafHash])
+  @@index([refType, refId])
+}
+
+/// A detected anomaly / failure signal. Adverse ones require human review before PUBLISHED.
+model Flag {
+  id        String       @id @default(cuid())
+  project   Project?     @relation(fields: [projectId], references: [id])
+  projectId String?
+  type      String // "STATUS_DOWNGRADE" | "BUFFER_REVERSAL" | "SERIAL_OVERLAP" | "DOUBLE_RETIREMENT" ...
+  severity  FlagSeverity
+  status    FlagStatus   @default(OPEN)
+  detail    Json
+  createdAt DateTime     @default(now())
+  reviewedBy String?
+  reviewedAt DateTime?
+
+  @@index([status, severity])
+  @@index([projectId])
+}
+
+/// Buyer-facing monitoring. Sensitive (a buyer's holdings) — kept private, never anchored.
+model WatchlistItem {
+  id          String   @id @default(cuid())
+  ownerId     String // org/user id from your auth layer
+  registry    String
+  registryProjectId String?
+  serial      String?
+  note        String?
+  createdAt   DateTime @default(now())
+
+  @@index([ownerId])
+}
+
+// ---------------------------------------------------------------------------
+// FORWARD MODELS (Phase 2+ — kept here to show the path; not used in Phase 1).
+// Uncomment and migrate when you reach tokenization / marketplace.
+//
+// model TokenizedCredit {
+//   id            String  @id @default(cuid())
+//   registry      String
+//   registryProjectId String
+//   serialStart   String
+//   serialEnd     String
+//   amount        Float   // tonnes == token units
+//   chain         String
+//   tokenId       String
+//   immobilizationProof String // attestor signature ref
+//   status        String  // IMMOBILIZED | RETIRED | REACTIVATED
+//   createdAt     DateTime @default(now())
+// }
+//
+// model RetirementCertificate {
+//   id          String  @id @default(cuid())
+//   tokenRef    String
+//   beneficiary String
+//   amount      Float
+//   txHash      String
+//   anchorLeafId String?
+//   createdAt   DateTime @default(now())
+// }
+// ---------------------------------------------------------------------------

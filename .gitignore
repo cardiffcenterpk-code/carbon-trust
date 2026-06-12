@@ -1,0 +1,22 @@
+node_modules/
+dist/
+.next/
+.turbo/
+*.tsbuildinfo
+
+# env
+.env
+.env.local
+.env.*.local
+
+# data / snapshots (keep the seed CSV, ignore generated blobs)
+data/snapshots/
+!data/allprojects.csv
+
+# prisma
+packages/db/prisma/migrations/dev.db*
+
+# os / editor
+.DS_Store
+.vscode/*
+!.vscode/extensions.json

@@ -1,0 +1,72 @@
+# Render blueprint. From the Render dashboard: New > Blueprint, point at this repo.
+# Provisions Postgres + the API web service + the scheduled ingestion worker.
+# Set the secret env vars (ANCHOR_PRIVATE_KEY, S3 creds) in the dashboard, not here.
+
+databases:
+  - name: carbon-trust-db
+    plan: basic-256mb
+    databaseName: carbon_trust
+    user: carbon_trust
+
+services:
+  # --- API (buyer-facing read API) ---
+  - type: web
+    name: carbon-trust-api
+    runtime: node
+    plan: starter
+    region: oregon
+    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm --filter @carbon-trust/db generate
+    startCommand: pnpm --filter @carbon-trust/api start
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: carbon-trust-db
+          property: connectionString
+      - key: API_PORT
+        value: 10000
+      - key: NODE_VERSION
+        value: 20.18.0
+
+  # --- Ingestion worker (steps 1-5 on a schedule) ---
+  - type: worker
+    name: carbon-trust-ingestion
+    runtime: node
+    plan: starter
+    region: oregon
+    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm --filter @carbon-trust/db generate
+    # Apply migrations once on release, then start the scheduler.
+    startCommand: pnpm --filter @carbon-trust/db migrate:deploy && pnpm --filter @carbon-trust/ingestion start
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: carbon-trust-db
+          property: connectionString
+      - key: NODE_VERSION
+        value: 20.18.0
+      - key: VERRA_PROJECTS_MODE
+        value: http
+      - key: VERRA_PROJECTS_URL
+        sync: false # set your live export URL in the dashboard
+      - key: BLOB_DRIVER
+        value: s3
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: ANCHOR_ENABLED
+        value: "true"
+      - key: ANCHOR_CHAIN
+        value: base
+      - key: ANCHOR_RPC_URL
+        sync: false
+      - key: ANCHOR_PRIVATE_KEY
+        sync: false
+      - key: ANCHOR_CONTRACT_ADDRESS
+        sync: false
+      - key: INGEST_CRON
+        value: "0 */6 * * *"

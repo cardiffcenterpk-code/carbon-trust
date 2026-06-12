@@ -1,0 +1,19 @@
+{
+  "name": "@carbon-trust/anchor",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@carbon-trust/shared": "workspace:*",
+    "viem": "2.21.45"
+  },
+  "devDependencies": {
+    "typescript": "5.6.3"
+  }
+}
